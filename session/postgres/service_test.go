@@ -2353,7 +2353,7 @@ func TestGetTrackEvents_WithLimit(t *testing.T) {
 		WithArgs("test-app", "test-user", "session-1", "alpha", sqlmock.AnyArg(), sqlmock.AnyArg(), 1).
 		WillReturnRows(rows)
 
-	result, err := s.getTrackEvents(context.Background(), []session.Key{key}, []*SessionState{sessState}, 1, time.Time{})
+	result, err := s.getTrackEvents(context.Background(), []session.Key{key}, []*SessionState{sessState}, 1, time.Time{}, nil)
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 	alpha := result[0]["alpha"]
@@ -2387,9 +2387,198 @@ func TestGetTrackEvents_OrdersByCreatedAtThenID(t *testing.T) {
 			sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"event"}))
 
-	_, err := s.getTrackEvents(context.Background(), []session.Key{key}, []*SessionState{sessState}, 0, time.Time{})
+	_, err := s.getTrackEvents(context.Background(), []session.Key{key}, []*SessionState{sessState}, 0, time.Time{}, nil)
 	require.NoError(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+const (
+	positionedTrackSelect = "SELECT id, created_at, event FROM session_track_events"
+	// trackCursorPredicate keeps the rows that share the cursor's created_at.
+	trackCursorPredicate = `created_at >= \$6 AND \(created_at > \$6 OR id > \$7\)`
+)
+
+// A follow cursor reads the track events stored after one position. Events
+// sharing the position's created_at, which a time-only filter drops, are
+// returned in storage order and carry the position the table assigned them.
+func TestGetTrackEvents_TrackEventCursor_ReturnsLaterEventsWithPositions(t *testing.T) {
+	s, mock, db := setupMockService(t, nil)
+	defer db.Close()
+
+	key := session.Key{
+		AppName:   "test-app",
+		UserID:    "test-user",
+		SessionID: "session-1",
+	}
+	createdAt := time.Date(2026, 12, 26, 12, 0, 0, 600, time.UTC)
+	// Rows come back newest first and are reversed into storage order.
+	rows := sqlmock.NewRows([]string{"id", "created_at", "event"}).
+		AddRow(43, createdAt, mustMarshalTrackEvent(t, `"a3"`)).
+		AddRow(42, createdAt, mustMarshalTrackEvent(t, `"a2"`))
+	mock.ExpectQuery(regexp.QuoteMeta(positionedTrackSelect)).
+		WithArgs("test-app", "test-user", "session-1", "alpha", sqlmock.AnyArg(), createdAt, 41).
+		WillReturnRows(rows)
+
+	got, err := s.GetTrackEvents(context.Background(), key, "alpha",
+		session.WithTrackEventCursor(session.TrackEventCursor{Timestamp: createdAt, Seq: 41}))
+	require.NoError(t, err)
+	require.Equal(t, []string{`"a2"`, `"a3"`}, trackEventPayloads(got.Events))
+	assert.Equal(t, []int64{42, 43}, trackEventPositions(got.Events))
+	assert.True(t, got.Events[0].Cursor.Timestamp.Equal(createdAt))
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestGetTrackEvents_TrackEventCursor_QueriesCompoundPredicate(t *testing.T) {
+	s, mock, db := setupMockService(t, nil)
+	defer db.Close()
+
+	key := session.Key{
+		AppName:   "test-app",
+		UserID:    "test-user",
+		SessionID: "session-1",
+	}
+	createdAt := time.Date(2026, 12, 26, 12, 0, 0, 600, time.UTC)
+	mock.ExpectQuery("(?s)"+regexp.QuoteMeta(positionedTrackSelect)+".*"+trackCursorPredicate+
+		".*ORDER BY created_at DESC, id DESC$").
+		WithArgs("test-app", "test-user", "session-1", "alpha", sqlmock.AnyArg(), createdAt, 41).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at", "event"}))
+
+	_, err := s.GetTrackEvents(context.Background(), key, "alpha",
+		session.WithTrackEventCursor(session.TrackEventCursor{Timestamp: createdAt, Seq: 41}))
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestGetTrackEvents_TrackEventCursor_WithLimit_BoundsCursorRows(t *testing.T) {
+	s, mock, db := setupMockService(t, nil)
+	defer db.Close()
+
+	key := session.Key{
+		AppName:   "test-app",
+		UserID:    "test-user",
+		SessionID: "session-1",
+	}
+	createdAt := time.Date(2026, 12, 26, 12, 0, 0, 600, time.UTC)
+	mock.ExpectQuery("(?s)"+regexp.QuoteMeta(positionedTrackSelect)+".*"+trackCursorPredicate+
+		`.*ORDER BY created_at DESC, id DESC\s+LIMIT \$8$`).
+		WithArgs("test-app", "test-user", "session-1", "alpha", sqlmock.AnyArg(), createdAt, 41, 5).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at", "event"}))
+
+	_, err := s.GetTrackEvents(context.Background(), key, "alpha",
+		session.WithTrackEventCursor(session.TrackEventCursor{Timestamp: createdAt, Seq: 41}),
+		session.WithEventNum(5))
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+// A cursor without a sequence bounds the read by time only, so the first
+// positioned read of a track passes a zero cursor to start from its beginning.
+func TestGetTrackEvents_TrackEventCursor_WithoutSequence_QueriesTimeBound(t *testing.T) {
+	tests := []struct {
+		name   string
+		cursor session.TrackEventCursor
+	}{
+		{name: "zero cursor reads from the start", cursor: session.TrackEventCursor{}},
+		{
+			name:   "time cursor reads after its time",
+			cursor: session.TrackEventCursor{Timestamp: time.Date(2026, 12, 26, 12, 0, 0, 600, time.UTC)},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, mock, db := setupMockService(t, nil)
+			defer db.Close()
+
+			key := session.Key{
+				AppName:   "test-app",
+				UserID:    "test-user",
+				SessionID: "session-1",
+			}
+			mock.ExpectQuery("(?s)"+regexp.QuoteMeta(positionedTrackSelect)+
+				`.*AND created_at > \$6\s+AND deleted_at IS NULL.*ORDER BY created_at DESC, id DESC$`).
+				WithArgs("test-app", "test-user", "session-1", "alpha", sqlmock.AnyArg(), tt.cursor.Timestamp).
+				WillReturnRows(sqlmock.NewRows([]string{"id", "created_at", "event"}))
+
+			_, err := s.GetTrackEvents(context.Background(), key, "alpha", session.WithTrackEventCursor(tt.cursor))
+			require.NoError(t, err)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+// A track cursor passed to GetSession reaches the track read, so a session
+// read returns track events with their positions too.
+func TestGetSession_TrackEventCursor_ReportsTrackPositions(t *testing.T) {
+	s, mock, db := setupMockService(t, nil)
+	defer db.Close()
+
+	key := session.Key{
+		AppName:   "test-app",
+		UserID:    "test-user",
+		SessionID: "test-session",
+	}
+	sessState := &SessionState{
+		ID:    "test-session",
+		State: session.StateMap{"tracks": []byte(`["agui"]`)},
+	}
+	stateBytes, err := json.Marshal(sessState)
+	require.NoError(t, err)
+	createdAt := time.Date(2026, 12, 26, 12, 0, 0, 600, time.UTC)
+
+	mock.ExpectQuery("SELECT state, created_at, updated_at FROM session_states").
+		WithArgs("test-app", "test-user", "test-session", sqlmock.AnyArg()).
+		WillReturnRows(sqlmock.NewRows([]string{"state", "created_at", "updated_at"}).
+			AddRow(stateBytes, createdAt, createdAt))
+	mock.ExpectQuery("SELECT key, value FROM app_states").
+		WithArgs("test-app", sqlmock.AnyArg()).
+		WillReturnRows(sqlmock.NewRows([]string{"key", "value"}))
+	mock.ExpectQuery("SELECT key, value FROM user_states").
+		WithArgs("test-app", "test-user", sqlmock.AnyArg()).
+		WillReturnRows(sqlmock.NewRows([]string{"key", "value"}))
+	mock.ExpectQuery("SELECT session_id, event FROM").
+		WithArgs("test-app", "test-user", "{test-session}").
+		WillReturnRows(sqlmock.NewRows([]string{"session_id", "event"}))
+	mock.ExpectQuery(regexp.QuoteMeta(positionedTrackSelect)).
+		WithArgs("test-app", "test-user", "test-session", "agui", sqlmock.AnyArg(), time.Time{}).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at", "event"}).
+			AddRow(7, createdAt, mustMarshalTrackEvent(t, `"track"`)))
+
+	sess, err := s.GetSession(context.Background(), key, session.WithTrackEventCursor(session.TrackEventCursor{}))
+	require.NoError(t, err)
+	require.NotNil(t, sess)
+	history, ok := sess.Tracks["agui"]
+	require.True(t, ok)
+	require.Len(t, history.Events, 1)
+	assert.Equal(t, int64(7), history.Events[0].Cursor.Seq)
+	assert.True(t, history.Events[0].Cursor.Timestamp.Equal(createdAt))
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func mustMarshalTrackEvent(t *testing.T, payload string) []byte {
+	t.Helper()
+	encoded, err := json.Marshal(&session.TrackEvent{
+		Track:     "alpha",
+		Payload:   json.RawMessage(payload),
+		Timestamp: time.Date(2026, 12, 26, 12, 0, 0, 600, time.UTC),
+	})
+	require.NoError(t, err)
+	return encoded
+}
+
+func trackEventPayloads(events []session.TrackEvent) []string {
+	payloads := make([]string, 0, len(events))
+	for _, event := range events {
+		payloads = append(payloads, string(event.Payload))
+	}
+	return payloads
+}
+
+func trackEventPositions(events []session.TrackEvent) []int64 {
+	positions := make([]int64, 0, len(events))
+	for _, event := range events {
+		positions = append(positions, event.Cursor.Seq)
+	}
+	return positions
 }
 
 func TestAppendEvent_InvalidKey(t *testing.T) {

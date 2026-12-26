@@ -35,6 +35,29 @@ type TrackEvent struct {
 	Track     Track           `json:"track"`
 	Payload   json.RawMessage `json:"payload"`
 	Timestamp time.Time       `json:"timestamp"`
+	// Cursor is the position the storage assigned to the event within its
+	// track. It is not persisted with the event payload: in-memory sessions set
+	// it on append, and storages that support track positions set it on the
+	// events returned to a read that passes WithTrackEventCursor. The zero
+	// value means the storage reports no position.
+	Cursor TrackEventCursor `json:"-"`
+}
+
+// TrackEventCursor identifies the position of one track event within the
+// storage order of its track. A track read that passes WithTrackEventCursor
+// returns the events the storage orders after this position, so a follower
+// advances the cursor to the last event it consumed to read on without gaps
+// or repeats, including for events that share a timestamp.
+type TrackEventCursor struct {
+	// Timestamp is the creation time the storage recorded for the event. It may
+	// be coarser than TrackEvent.Timestamp, for example a column with
+	// microsecond resolution, and is only comparable with values returned by
+	// the same storage.
+	Timestamp time.Time
+	// Seq orders events that share Timestamp. It is zero when the storage
+	// assigns no sequence, in which case reads compare Timestamp only, as
+	// WithEventTime does.
+	Seq int64
 }
 
 // TrackEvents bundles the track events.

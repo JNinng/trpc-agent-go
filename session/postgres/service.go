@@ -343,6 +343,7 @@ func (s *Service) GetSession(
 			c.Options.EventNum,
 			c.Options.EventTime,
 			c.Options.EventPage,
+			c.Options.TrackEventCursor,
 		)
 		if err != nil {
 			return nil, fmt.Errorf(
@@ -794,6 +795,7 @@ func (s *Service) GetTrackEvents(
 		[][]session.Track{{track}},
 		opt.EventNum,
 		opt.EventTime,
+		opt.TrackEventCursor,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("postgres session service get track events failed: %w", err)
