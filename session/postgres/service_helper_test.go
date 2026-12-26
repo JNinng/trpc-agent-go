@@ -25,7 +25,7 @@ func TestGetTrackEventsByTrackLists_EmptyAndMismatch(t *testing.T) {
 	require.NoError(t, err)
 	defer db.Close()
 	s := createTestService(t, db)
-	got, err := s.getTrackEventsByTrackLists(context.Background(), nil, nil, 0, time.Time{})
+	got, err := s.getTrackEventsByTrackLists(context.Background(), nil, nil, 0, time.Time{}, nil)
 	require.NoError(t, err)
 	assert.Nil(t, got)
 	_, err = s.getTrackEventsByTrackLists(
@@ -34,6 +34,7 @@ func TestGetTrackEventsByTrackLists_EmptyAndMismatch(t *testing.T) {
 		nil,
 		0,
 		time.Time{},
+		nil,
 	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "track lists count mismatch")

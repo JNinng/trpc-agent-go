@@ -1525,7 +1525,9 @@ func TestMessagesSnapshotFollowEmitsTimeoutWhenNoTerminalEvent(t *testing.T) {
 	require.Equal(t, "messages snapshot follow timeout", errEvt.Message)
 }
 
-func TestMessagesSnapshotFollowSkipsInvalidAndNonIncrementalTrackEvents(t *testing.T) {
+// Storages that report no track positions are followed by time only, so an
+// event sharing the cursor timestamp cannot be told apart from the cursor event.
+func TestMessagesSnapshotFollow_TrackEventsWithoutPositions_SkipsSameTimestampAndInvalidEvents(t *testing.T) {
 	base := time.Now().Add(-time.Second)
 	initial := &session.TrackEvents{
 		Track: track.TrackAGUI,
@@ -1539,7 +1541,7 @@ func TestMessagesSnapshotFollowSkipsInvalidAndNonIncrementalTrackEvents(t *testi
 	follow := &session.TrackEvents{
 		Track: track.TrackAGUI,
 		Events: []session.TrackEvent{
-			// Same timestamp as the initial cursor should be ignored.
+			// Same timestamp as the initial cursor: not strictly after it, so skipped.
 			{Track: track.TrackAGUI, Payload: []byte(`{"type":"CUSTOM","name":"ignored"}`), Timestamp: base.Add(2 * time.Millisecond)},
 			// Invalid JSON should be skipped.
 			{Track: track.TrackAGUI, Payload: []byte("{"), Timestamp: base.Add(3 * time.Millisecond)},

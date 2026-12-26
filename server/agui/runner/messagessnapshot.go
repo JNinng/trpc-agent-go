@@ -138,7 +138,8 @@ func (r *runner) messagesSnapshot(ctx context.Context, input *runInput, events c
 // In order to fetch the history messages as much as possible, still return the messages even if there is an error.
 func (r *runner) getMessagesSnapshotEvent(ctx context.Context,
 	sessionKey session.Key) (*aguievents.MessagesSnapshotEvent, *session.TrackEvents, error) {
-	trackEvents, err := r.tracker.GetEvents(ctx, sessionKey)
+	// The track positions read here anchor the follow cursor on the last event.
+	trackEvents, err := r.tracker.GetEvents(ctx, sessionKey, session.WithTrackEventCursor(session.TrackEventCursor{}))
 	if err != nil {
 		return nil, nil, fmt.Errorf("get track events: %w", err)
 	}
@@ -210,7 +211,7 @@ func (r *runner) messagesSnapshotFollow(
 	events chan<- aguievents.Event,
 	initial *session.TrackEvents,
 ) {
-	cursorTime := lastTrackTimestamp(initial)
+	cursor := lastFollowCursor(initial)
 	pollInterval := r.flushInterval
 	if pollInterval <= 0 {
 		r.emitEvent(ctx, events, aguievents.NewRunErrorEvent("messages snapshot follow requires a positive flush interval",
@@ -239,7 +240,7 @@ func (r *runner) messagesSnapshotFollow(
 				aguievents.WithRunID(input.runID)), input)
 			return
 		case <-ticker.C:
-			if !r.handleMessagesSnapshotFollowTick(ctx, input, events, &cursorTime) {
+			if !r.handleMessagesSnapshotFollowTick(ctx, input, events, &cursor) {
 				return
 			}
 		}
@@ -250,9 +251,9 @@ func (r *runner) handleMessagesSnapshotFollowTick(
 	ctx context.Context,
 	input *runInput,
 	events chan<- aguievents.Event,
-	cursorTime *time.Time,
+	cursor *followCursor,
 ) bool {
-	trackEvents, err := r.tracker.GetEvents(ctx, input.key, session.WithEventTime(*cursorTime))
+	trackEvents, err := r.tracker.GetEvents(ctx, input.key, cursor.readOptions()...)
 	if err != nil {
 		if isEmptyTrackEventsError(err) {
 			return true
@@ -265,10 +266,10 @@ func (r *runner) handleMessagesSnapshotFollowTick(
 		return true
 	}
 	for _, trackEvent := range trackEvents.Events {
-		if !trackEvent.Timestamp.After(*cursorTime) {
+		if !cursor.passed(trackEvent) {
 			continue
 		}
-		*cursorTime = trackEvent.Timestamp
+		*cursor = newFollowCursor(trackEvent)
 		if len(trackEvent.Payload) == 0 {
 			continue
 		}
@@ -325,9 +326,49 @@ func terminalRunSignal(evt aguievents.Event) (terminal bool, errMessage string) 
 	}
 }
 
-func lastTrackTimestamp(trackEvents *session.TrackEvents) time.Time {
-	if trackEvents == nil || len(trackEvents.Events) == 0 {
-		return time.Time{}
+// followCursor marks the last track event a follow stream consumed.
+type followCursor struct {
+	// eventTime is the timestamp of the consumed event. It bounds the reads of
+	// storages that report no track positions.
+	eventTime time.Time
+	// position is the storage position of the consumed event. A zero Seq means
+	// the storage reports no position.
+	position session.TrackEventCursor
+}
+
+// newFollowCursor returns the cursor pointing at one track event.
+func newFollowCursor(event session.TrackEvent) followCursor {
+	return followCursor{eventTime: event.Timestamp, position: event.Cursor}
+}
+
+// readOptions returns the track read options resuming after the cursor.
+func (c followCursor) readOptions() []session.Option {
+	opts := []session.Option{session.WithEventTime(c.eventTime)}
+	if c.position.Seq > 0 {
+		opts = append(opts, session.WithTrackEventCursor(c.position))
 	}
-	return trackEvents.Events[len(trackEvents.Events)-1].Timestamp
+	return opts
+}
+
+// passed reports whether a track event returned by a follow read comes after
+// the cursor. A positioned read returns only such events, so this drops the
+// repeats of a storage that returns the cursor event or earlier ones again,
+// while events sharing the cursor timestamp still pass. Storages without
+// positions are read by time only, so events not strictly after the cursor
+// time are dropped.
+func (c followCursor) passed(event session.TrackEvent) bool {
+	afterTime := event.Timestamp.After(c.eventTime)
+	if c.position.Seq <= 0 {
+		return afterTime
+	}
+	return event.Cursor.Seq > c.position.Seq || afterTime
+}
+
+// lastFollowCursor returns the cursor pointing at the last event of the
+// initial snapshot.
+func lastFollowCursor(trackEvents *session.TrackEvents) followCursor {
+	if trackEvents == nil || len(trackEvents.Events) == 0 {
+		return followCursor{}
+	}
+	return newFollowCursor(trackEvents.Events[len(trackEvents.Events)-1])
 }

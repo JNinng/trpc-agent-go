@@ -540,7 +540,7 @@ func TestGetSession(t *testing.T) {
 			WithArgs(key.AppName, key.UserID, key.SessionID, sqlmock.AnyArg()).
 			WillReturnRows(rows)
 
-		sess, err := s.getSession(context.Background(), key, 0, time.Time{}, nil)
+		sess, err := s.getSession(context.Background(), key, 0, time.Time{}, nil, nil)
 		assert.Error(t, err)
 		assert.Nil(t, sess)
 		assert.Contains(t, err.Error(), "unmarshal session state failed")
@@ -584,7 +584,7 @@ func TestGetSession(t *testing.T) {
 			WillReturnRows(sqlmock.NewRows([]string{"session_id", "event"}).
 				AddRow("session1", []byte("invalid-event-json")))
 
-		sess, err := s.getSession(context.Background(), key, 0, time.Time{}, nil)
+		sess, err := s.getSession(context.Background(), key, 0, time.Time{}, nil, nil)
 		assert.Error(t, err)
 		assert.Nil(t, sess)
 		assert.Contains(t, err.Error(), "get events failed")

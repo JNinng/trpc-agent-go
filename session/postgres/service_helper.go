@@ -28,6 +28,7 @@ func (s *Service) getSession(
 	limit int,
 	afterTime time.Time,
 	page *session.EventPage,
+	trackCursor *session.TrackEventCursor,
 ) (*session.Session, error) {
 	// Query session state (always filter deleted records)
 	var sessState *SessionState
@@ -107,7 +108,7 @@ func (s *Service) getSession(
 		session.WithSessionCreatedAt(sessState.CreatedAt),
 		session.WithSessionUpdatedAt(sessState.UpdatedAt),
 	)
-	trackEventsList, err := s.getTrackEvents(ctx, []session.Key{key}, []*SessionState{sessState}, limit, afterTime)
+	trackEventsList, err := s.getTrackEvents(ctx, []session.Key{key}, []*SessionState{sessState}, limit, afterTime, trackCursor)
 	if err != nil {
 		return nil, fmt.Errorf("get track events failed: %w", err)
 	}
@@ -226,7 +227,7 @@ func (s *Service) listSessions(
 	}
 
 	// Batch load track events for all sessions.
-	trackEvents, err := s.getTrackEvents(ctx, sessionKeys, sessStates, limit, afterTime)
+	trackEvents, err := s.getTrackEvents(ctx, sessionKeys, sessStates, limit, afterTime, nil)
 	if err != nil {
 		return nil, fmt.Errorf("get track events: %w", err)
 	}
@@ -787,6 +788,7 @@ func (s *Service) getTrackEvents(
 	sessionStates []*SessionState,
 	limit int,
 	afterTime time.Time,
+	cursor *session.TrackEventCursor,
 ) ([]map[session.Track][]session.TrackEvent, error) {
 	if len(sessionKeys) == 0 {
 		return nil, nil
@@ -802,15 +804,19 @@ func (s *Service) getTrackEvents(
 		}
 		trackLists[i] = tracks
 	}
-	return s.getTrackEventsByTrackLists(ctx, sessionKeys, trackLists, limit, afterTime)
+	return s.getTrackEventsByTrackLists(ctx, sessionKeys, trackLists, limit, afterTime, cursor)
 }
 
+// getTrackEventsByTrackLists batch loads the track events of each track. A
+// non-nil cursor reads the events stored after its position and returns each
+// event with the position the table assigned it.
 func (s *Service) getTrackEventsByTrackLists(
 	ctx context.Context,
 	sessionKeys []session.Key,
 	trackLists [][]session.Track,
 	limit int,
 	afterTime time.Time,
+	cursor *session.TrackEventCursor,
 ) ([]map[session.Track][]session.TrackEvent, error) {
 	if len(sessionKeys) == 0 {
 		return nil, nil
@@ -829,26 +835,7 @@ func (s *Service) getTrackEventsByTrackLists(
 	for i, key := range sessionKeys {
 		tracks := trackLists[i]
 		for _, track := range tracks {
-			var query string
-			var args []any
-			if limit > 0 {
-				query = fmt.Sprintf(`SELECT event FROM %s
-					WHERE app_name = $1 AND user_id = $2 AND session_id = $3 AND track = $4
-					AND (expires_at IS NULL OR expires_at > $5)
-					AND created_at > $6
-					AND deleted_at IS NULL
-					ORDER BY created_at DESC, id DESC
-					LIMIT $7`, s.tableSessionTracks)
-				args = []any{key.AppName, key.UserID, key.SessionID, track, now, afterTime, limit}
-			} else {
-				query = fmt.Sprintf(`SELECT event FROM %s
-					WHERE app_name = $1 AND user_id = $2 AND session_id = $3 AND track = $4
-					AND (expires_at IS NULL OR expires_at > $5)
-					AND created_at > $6
-					AND deleted_at IS NULL
-					ORDER BY created_at DESC, id DESC`, s.tableSessionTracks)
-				args = []any{key.AppName, key.UserID, key.SessionID, track, now, afterTime}
-			}
+			query, args := trackEventQuery(s.tableSessionTracks, key, track, now, afterTime, cursor, limit)
 			queries = append(queries, &trackQuery{
 				sessionIdx: i,
 				track:      track,
@@ -861,15 +848,24 @@ func (s *Service) getTrackEventsByTrackLists(
 	for _, q := range queries {
 		events := make([]session.TrackEvent, 0)
 		err := s.pgClient.Query(ctx, func(rows *sql.Rows) error {
+			var (
+				eventBytes []byte
+				position   session.TrackEventCursor
+				// A positioned read selects id and created_at ahead of the event.
+				dest = []any{&eventBytes}
+			)
+			if cursor != nil {
+				dest = []any{&position.Seq, &position.Timestamp, &eventBytes}
+			}
 			for rows.Next() {
-				var eventBytes []byte
-				if err := rows.Scan(&eventBytes); err != nil {
+				if err := rows.Scan(dest...); err != nil {
 					return err
 				}
 				var event session.TrackEvent
 				if err := json.Unmarshal(eventBytes, &event); err != nil {
 					return fmt.Errorf("unmarshal track event failed: %w", err)
 				}
+				event.Cursor = position
 				events = append(events, event)
 			}
 			return nil
@@ -891,6 +887,46 @@ func (s *Service) getTrackEventsByTrackLists(
 		}
 	}
 	return results, nil
+}
+
+// trackEventQuery builds the query for one track. A cursor returns the rows
+// ordered after its position by (created_at, id) and selects the position of
+// every row, which keeps the events sharing the cursor's created_at. The
+// position time is the created_at the table returned, so the comparison is
+// exact even though the column rounds the event timestamp to microseconds.
+// Without a cursor the read starts strictly after afterTime.
+func trackEventQuery(
+	table string,
+	key session.Key,
+	track session.Track,
+	now time.Time,
+	afterTime time.Time,
+	cursor *session.TrackEventCursor,
+	limit int,
+) (string, []any) {
+	columns, bound, boundArgs := "event", "created_at > $6", []any{afterTime}
+	if cursor != nil {
+		columns = "id, created_at, event"
+		boundArgs = []any{cursor.Timestamp}
+		if cursor.Seq > 0 {
+			bound = "created_at >= $6 AND (created_at > $6 OR id > $7)"
+			boundArgs = append(boundArgs, cursor.Seq)
+		}
+	}
+	args := []any{key.AppName, key.UserID, key.SessionID, track, now}
+	args = append(args, boundArgs...)
+	query := fmt.Sprintf(`SELECT %s FROM %s
+		WHERE app_name = $1 AND user_id = $2 AND session_id = $3 AND track = $4
+		AND (expires_at IS NULL OR expires_at > $5)
+		AND %s
+		AND deleted_at IS NULL
+		ORDER BY created_at DESC, id DESC`, columns, table, bound)
+	if limit > 0 {
+		query += fmt.Sprintf(`
+		LIMIT $%d`, len(args)+1)
+		args = append(args, limit)
+	}
+	return query, args
 }
 
 // getSummariesList batch loads summaries for multiple sessions.

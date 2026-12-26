@@ -384,7 +384,9 @@ func (sess *Session) GetEventCount() int {
 	return len(sess.Events)
 }
 
-// AppendTrackEvent appends a track event to the session.
+// AppendTrackEvent appends a track event to the session. The appended copy
+// carries a Cursor whose Seq is one plus the number of events already stored
+// in the track, so events that share a timestamp never share a position.
 func (sess *Session) AppendTrackEvent(event *TrackEvent, opts ...Option) error {
 	if sess == nil {
 		return fmt.Errorf("session is nil")
@@ -412,7 +414,9 @@ func (sess *Session) AppendTrackEvent(event *TrackEvent, opts ...Option) error {
 		trackEvents = &TrackEvents{Track: event.Track}
 		sess.Tracks[event.Track] = trackEvents
 	}
-	trackEvents.Events = append(trackEvents.Events, *event)
+	stored := *event
+	stored.Cursor = TrackEventCursor{Timestamp: event.Timestamp, Seq: int64(len(trackEvents.Events)) + 1}
+	trackEvents.Events = append(trackEvents.Events, stored)
 	sess.UpdatedAt = time.Now()
 	return nil
 }
@@ -780,6 +784,11 @@ type Options struct {
 	EventPage           *EventPage       // EventPage enables GetSession-only offset pagination when non-nil.
 	ListSessionOnlyMeta bool             // ListSessionOnlyMeta is only honored by ListSessions.
 	ListSessionPage     *ListSessionPage // ListSessionPage enables ListSessions offset pagination when non-nil.
+
+	// TrackEventCursor, when non-nil, reads track events after a storage
+	// position instead of filtering them by EventTime. Backends that do not
+	// support track positions ignore it. Session events are unaffected.
+	TrackEventCursor *TrackEventCursor
 }
 
 // ListSessionPage specifies offset-based pagination for ListSessions.
@@ -807,10 +816,25 @@ func WithEventNum(num int) Option {
 	}
 }
 
-// WithEventTime is the option for the time of the recent events.
+// WithEventTime is the option for the time of the recent events. Session
+// events with this time are included, and so are the track events of an
+// in-memory session, but SQL-backed stores return only track events stored
+// strictly after it; use WithTrackEventCursor to resume track reads at an
+// exact position.
 func WithEventTime(time time.Time) Option {
 	return func(o *Options) {
 		o.EventTime = time
+	}
+}
+
+// WithTrackEventCursor is the option for reading track events after the
+// position of one track event. Backends that support track positions return
+// the events they order after the cursor, taking precedence over
+// WithEventTime for track events; other backends ignore it. A cursor with a
+// zero Seq compares the creation time only, as WithEventTime does.
+func WithTrackEventCursor(cursor TrackEventCursor) Option {
+	return func(o *Options) {
+		o.TrackEventCursor = &cursor
 	}
 }
 

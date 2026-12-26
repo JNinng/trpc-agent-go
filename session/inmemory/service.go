@@ -96,27 +96,61 @@ func filterTrackEvents(events []session.TrackEvent, after time.Time, limit int) 
 			filtered = out
 		}
 	}
-	if limit > 0 && len(filtered) > limit {
-		filtered = filtered[len(filtered)-limit:]
-		out := make([]session.TrackEvent, len(filtered))
-		copy(out, filtered)
-		filtered = out
+	return limitTrackEvents(filtered, limit)
+}
+
+// limitTrackEvents keeps the most recent limit track events.
+func limitTrackEvents(events []session.TrackEvent, limit int) []session.TrackEvent {
+	if limit > 0 && len(events) > limit {
+		tail := make([]session.TrackEvent, limit)
+		copy(tail, events[len(events)-limit:])
+		return tail
 	}
-	return filtered
+	return events
+}
+
+// filterTrackEventsAfterCursor returns the events appended after the one at
+// the cursor position. When the session no longer holds that event, for
+// example after it was recreated, the read falls back to the creation time.
+func filterTrackEventsAfterCursor(
+	events []session.TrackEvent,
+	cursor session.TrackEventCursor,
+	limit int,
+) []session.TrackEvent {
+	for i, evt := range events {
+		if evt.Cursor.Seq == cursor.Seq && evt.Cursor.Timestamp.Equal(cursor.Timestamp) {
+			return limitTrackEvents(events[i+1:], limit)
+		}
+	}
+	return filterTrackEvents(events, cursor.Timestamp, limit)
 }
 
 func applyTrackFiltering(sess *session.Session, opt *session.Options) {
 	if sess == nil || sess.Tracks == nil || opt == nil {
 		return
 	}
-	if opt.EventNum <= 0 && opt.EventTime.IsZero() {
+	cursor := opt.TrackEventCursor
+	if cursor != nil && cursor.Seq > 0 {
+		for _, history := range sess.Tracks {
+			if history == nil {
+				continue
+			}
+			history.Events = filterTrackEventsAfterCursor(history.Events, *cursor, opt.EventNum)
+		}
+		return
+	}
+	after := opt.EventTime
+	if cursor != nil {
+		after = cursor.Timestamp
+	}
+	if opt.EventNum <= 0 && after.IsZero() {
 		return
 	}
 	for _, history := range sess.Tracks {
 		if history == nil {
 			continue
 		}
-		history.Events = filterTrackEvents(history.Events, opt.EventTime, opt.EventNum)
+		history.Events = filterTrackEvents(history.Events, after, opt.EventNum)
 	}
 }
 
