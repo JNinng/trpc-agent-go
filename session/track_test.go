@@ -12,6 +12,7 @@ package session
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -124,6 +125,70 @@ func TestEnsureTrackExists(t *testing.T) {
 			assert.Equal(t, tt.wantTracks, decodeTrackIndex(t, state))
 		})
 	}
+}
+
+func TestSessionAppendTrackEvent_SameTimestamp_AssignsDistinctPositions(t *testing.T) {
+	sess := NewSession("app", "user", "session")
+	ts := time.Date(2026, 12, 26, 12, 0, 0, 600, time.UTC)
+	payloads := []string{`"a1"`, `"a2"`, `"a3"`}
+	for _, payload := range payloads {
+		require.NoError(t, sess.AppendTrackEvent(&TrackEvent{
+			Track:     "alpha",
+			Payload:   json.RawMessage(payload),
+			Timestamp: ts,
+		}))
+	}
+
+	got, err := sess.GetTrackEvents("alpha")
+	require.NoError(t, err)
+	require.Len(t, got.Events, len(payloads))
+	assert.Equal(t, []int64{1, 2, 3}, trackEventPositions(got.Events))
+}
+
+func TestSessionAppendTrackEvent_PositionTimestamp_MirrorsEventTimestamp(t *testing.T) {
+	sess := NewSession("app", "user", "session")
+	ts := time.Date(2026, 12, 26, 12, 0, 0, 600, time.UTC)
+	require.NoError(t, sess.AppendTrackEvent(&TrackEvent{Track: "alpha", Payload: json.RawMessage(`"a1"`), Timestamp: ts}))
+
+	got, err := sess.GetTrackEvents("alpha")
+	require.NoError(t, err)
+	require.Len(t, got.Events, 1)
+	assert.True(t, got.Events[0].Cursor.Timestamp.Equal(ts))
+}
+
+func TestSessionAppendTrackEvent_Positions_CountPerTrack(t *testing.T) {
+	sess := NewSession("app", "user", "session")
+	ts := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	for _, track := range []Track{"alpha", "alpha", "beta"} {
+		require.NoError(t, sess.AppendTrackEvent(&TrackEvent{Track: track, Payload: json.RawMessage(`"p"`), Timestamp: ts}))
+	}
+
+	beta, err := sess.GetTrackEvents("beta")
+	require.NoError(t, err)
+	require.Len(t, beta.Events, 1)
+	assert.Equal(t, int64(1), beta.Events[0].Cursor.Seq)
+}
+
+func TestTrackEventMarshalJSON_CursorSet_OmitsCursor(t *testing.T) {
+	ts := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	event := TrackEvent{
+		Track:     "alpha",
+		Payload:   json.RawMessage(`"a1"`),
+		Timestamp: ts,
+		Cursor:    TrackEventCursor{Timestamp: ts, Seq: 7},
+	}
+
+	encoded, err := json.Marshal(event)
+	require.NoError(t, err)
+	assert.Equal(t, `{"track":"alpha","payload":"a1","timestamp":"2026-12-26T12:00:00Z"}`, string(encoded))
+}
+
+func trackEventPositions(events []TrackEvent) []int64 {
+	positions := make([]int64, 0, len(events))
+	for _, event := range events {
+		positions = append(positions, event.Cursor.Seq)
+	}
+	return positions
 }
 
 func mustMarshalTracks(t *testing.T, tracks []Track) []byte {

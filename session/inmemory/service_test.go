@@ -1529,6 +1529,97 @@ func TestSessionServiceGetTrackEvents(t *testing.T) {
 	require.Empty(t, missing.Events)
 }
 
+func TestSessionServiceGetTrackEvents_TrackEventCursor(t *testing.T) {
+	// Every event shares one timestamp, so a time-only read cannot tell them apart.
+	ts := time.Date(2026, 12, 26, 12, 0, 0, 600, time.UTC)
+	payloads := []string{`"a1"`, `"a2"`, `"a3"`}
+	tests := []struct {
+		name    string
+		options func(events []session.TrackEvent) []session.Option
+		want    []string
+	}{
+		{
+			name: "position of the second event returns the later same-timestamp events",
+			options: func(events []session.TrackEvent) []session.Option {
+				return []session.Option{session.WithTrackEventCursor(events[1].Cursor)}
+			},
+			want: []string{`"a3"`},
+		},
+		{
+			name: "zero cursor returns every event with positions",
+			options: func(events []session.TrackEvent) []session.Option {
+				return []session.Option{session.WithTrackEventCursor(session.TrackEventCursor{})}
+			},
+			want: []string{`"a1"`, `"a2"`, `"a3"`},
+		},
+		{
+			name: "cursor without sequence returns events at and after its time",
+			options: func(events []session.TrackEvent) []session.Option {
+				return []session.Option{session.WithTrackEventCursor(session.TrackEventCursor{Timestamp: ts})}
+			},
+			want: []string{`"a1"`, `"a2"`, `"a3"`},
+		},
+		{
+			name: "position the session no longer holds returns events at and after its time",
+			options: func(events []session.TrackEvent) []session.Option {
+				return []session.Option{session.WithTrackEventCursor(session.TrackEventCursor{Timestamp: ts, Seq: 99})}
+			},
+			want: []string{`"a1"`, `"a2"`, `"a3"`},
+		},
+		{
+			name: "zero cursor overrides event time",
+			options: func(events []session.TrackEvent) []session.Option {
+				return []session.Option{
+					session.WithEventTime(ts.Add(time.Hour)),
+					session.WithTrackEventCursor(session.TrackEventCursor{}),
+				}
+			},
+			want: []string{`"a1"`, `"a2"`, `"a3"`},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			service := NewSessionService()
+			defer service.Close()
+			ctx := context.Background()
+			key := session.Key{AppName: "track-app", UserID: "track-user", SessionID: "track-session"}
+			sess, err := service.CreateSession(ctx, key, session.StateMap{})
+			require.NoError(t, err)
+			for _, payload := range payloads {
+				require.NoError(t, service.AppendTrackEvent(ctx, sess, &session.TrackEvent{
+					Track:     "alpha",
+					Payload:   json.RawMessage(payload),
+					Timestamp: ts,
+				}))
+			}
+			all, err := service.GetTrackEvents(ctx, key, "alpha", session.WithTrackEventCursor(session.TrackEventCursor{}))
+			require.NoError(t, err)
+			require.Len(t, all.Events, len(payloads))
+			assert.Equal(t, []int64{1, 2, 3}, trackEventPositions(all.Events))
+
+			got, err := service.GetTrackEvents(ctx, key, "alpha", tt.options(all.Events)...)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, trackEventPayloads(got.Events))
+		})
+	}
+}
+
+func trackEventPositions(events []session.TrackEvent) []int64 {
+	positions := make([]int64, 0, len(events))
+	for _, event := range events {
+		positions = append(positions, event.Cursor.Seq)
+	}
+	return positions
+}
+
+func trackEventPayloads(events []session.TrackEvent) []string {
+	payloads := make([]string, 0, len(events))
+	for _, event := range events {
+		payloads = append(payloads, string(event.Payload))
+	}
+	return payloads
+}
+
 func TestSessionServiceGetTrackEventsEmptyAndErrors(t *testing.T) {
 	service := NewSessionService()
 	defer service.Close()
